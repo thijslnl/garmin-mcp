@@ -1,0 +1,19 @@
+# Copy to config.yaml. Everything is optional, but zones, TRIMP, IF and TSS are
+# only right with your own numbers. After changing a threshold, run "recompute".
+athlete:
+  max_hr: 185
+  run_lthr: 160        # threshold heart rate for running
+  bike_lthr: 152       # for cycling; left out: run_lthr - 8
+  ftp: 240             # watts; left out: no IF, TSS or power zones
+  # hr_zone_pct: [0.80, 0.89, 0.95, 1.00]   # start of Z2..Z5 as a share of LTHR
+
+# Free text for the profile, under any name you like.
+notes:
+  training_days: swim on Monday, long ride on Sunday
+
+races:
+  - name: Example triathlon
+    date: 2027-06-01
+    distances: 1.5 km swim / 40 km bike / 10 km run
+    goal: finish feeling good
+    target_time: ""

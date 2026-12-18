@@ -1,0 +1,14 @@
+# Secrets and personal data
+.env
+config.yaml
+tokens/
+state/
+data/
+import/
+*.fit
+*.zip
+*.db
+
+__pycache__/
+.pytest_cache/
+.venv/

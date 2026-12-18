@@ -1,0 +1,4 @@
+*
+!garmin_mcp/
+!requirements.txt
+**/__pycache__/

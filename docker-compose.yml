@@ -1,0 +1,38 @@
+# Two services from one image. Only the sync can write data and log in to Garmin;
+# the server reads the database and never sees the Garmin login.
+services:
+  server:
+    image: garmin-mcp
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8790:8790"
+    environment:
+      - TZ=${TZ:-UTC}
+      - MCP_HOST=0.0.0.0   # inside the container; the port above is local only
+      - MCP_PUBLIC_URL=${MCP_PUBLIC_URL:-http://localhost:8790}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data:ro
+      - ./state:/app/state
+
+  sync:
+    image: garmin-mcp
+    build: .
+    profiles: [sync]       # runs only when asked: docker compose run --rm sync ...
+    entrypoint: ["python", "-m", "garmin_mcp.sync"]
+    command: ["sync"]
+    env_file: .env
+    environment:
+      - TZ=${TZ:-UTC}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data
+      - ./tokens:/app/tokens
+      - ./import:/app/import:ro
