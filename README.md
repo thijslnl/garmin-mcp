@@ -1,210 +1,100 @@
 # Garmin MCP server
 
-Ask Claude, or any other MCP client, about your own Garmin data: activities,
-splits, per-second samples, sleep, HRV, training load.
+A read-only MCP server that lets Claude, or any other MCP client, answer questions about your own Garmin data.
 
+"How did my long rides develop this spring?" needs activities, heart rate zones and training load together. This project
+syncs your Garmin Connect data into a local SQLite database and gives the model seven tools that return compact answers,
+with the maths already done.
+
+I built it so an LLM can act as my triathlon coach, without giving a third party access to my Garmin account or uploading
+files by hand. In my own setup it gives me a daily update on yesterday's workouts and health metrics, with the planned
+training. It started as part of [triathlon-coach](https://github.com/thijslnl/triathlon-coach).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    G[Garmin Connect] --> S[Sync container<br/>scheduled]
+    S -->|writes| D[(SQLite<br/>on your machine)]
+    D -->|read-only| M[MCP server<br/>7 tools]
+    M <-->|stdio| L[Local client<br/>Claude Code, Desktop]
+    M <-->|HTTP + OAuth| H[HTTP client]
 ```
-Garmin Connect ──► sync (cron) ──► data/garmin.db ──► MCP server ──► your MCP client
-                   writes          SQLite             read-only
-```
 
-- **Your own copy.** The sync downloads the original FIT recordings and daily
-  wellness values into a local SQLite database. The MCP server only reads that
-  database; it never contacts Garmin and never sees your Garmin login.
-- **Read-only.** Seven tools, none of which can change anything.
-- **Made for language models.** Answers are compact text, with limits on range and
-  size, and with the maths already done (normalized power, TSS, decoupling,
-  fitness and fatigue).
-
-It uses the unofficial Garmin Connect API through
-[python-garminconnect](https://github.com/cyberjunky/python-garminconnect), so a
-change at Garmin can break the sync. This project is not affiliated with Garmin.
-
-## Tools
+Python, the official MCP SDK (`mcp`), `garminconnect` for the download and `fitdecode` for the original recordings. The
+server contains no model: your MCP client brings its own.
 
 | Tool | What it returns |
 |---|---|
-| [`get_athlete_profile`](#get_athlete_profile) | thresholds, zones, races, latest weight and VO2max |
-| [`list_activities`](#list_activities) | one line per activity in a date range |
-| [`get_activity`](#get_activity) | everything about one activity, with splits |
-| [`get_activity_samples`](#get_activity_samples) | the recording itself as CSV, down to 1 second |
-| [`get_wellness`](#get_wellness) | daily resting HR, HRV, sleep, stress, weight and more |
-| [`get_training_summary`](#get_training_summary) | volume, load and form per day, week or month |
-| [`get_strength_sessions`](#get_strength_sessions) | strength sessions, with sets if there is a log |
+| `get_athlete_profile` | thresholds, zones, races, latest weight and VO2max |
+| `list_activities` | one line per activity in a date range |
+| `get_activity` | one activity in detail: zones, load, power, splits, multisport legs |
+| `get_activity_samples` | the recording as CSV, down to 1 second |
+| `get_wellness` | daily resting HR, HRV, sleep, stress, weight and more |
+| `get_training_summary` | volume, load and form per day, week or month |
+| `get_strength_sessions` | strength sessions, with sets if there is a log |
 
-Dates are `YYYY-MM-DD` and include both ends; `end` defaults to today. A call
-covers at most 366 days. Times are in your own time zone (`TZ`). The examples
-below are made up.
+Parameters, example output and formulas: [docs/tools.md](docs/tools.md).
 
-### get_athlete_profile
+## Security and trust
 
-No parameters. Maximum and threshold heart rate, FTP, heart rate and power zones,
-your notes and races from `config.yaml`, and the latest weight and VO2max from
-Garmin.
+- **Read-only by design.** No tool can write. The database is opened read-only, and its folder is mounted read-only in
+  the server container.
+- **Split access.** Only the sync has the Garmin login and can write data. The server gets neither, and never contacts
+  Garmin.
+- **Limited input.** Every argument is checked and SQL values are parameterized. Date ranges and rows are capped, so one
+  call cannot return the whole database.
+- **Login for HTTP mode.** OAuth 2.1 with PKCE, behind a password and an authenticator code. Only listed callback addresses
+  can register. Access tokens last one hour; refresh tokens work once, and reuse ends that session. There are rate limits
+  and a lockout after five failed logins. Stdio mode has no login: your client starts the server itself.
+- **Credentials.** The Garmin password can stay out of `.env`: you type it once and the sync keeps tokens in `tokens/`. The
+  server password is stored as a scrypt hash, and OAuth tokens as SHA-256 hashes.
+- **What leaves your machine:** whatever a tool returns goes to your MCP client and its model provider. GPS positions are
+  never stored. Logs hold tool names and sizes, not arguments or health values.
 
-### list_activities
+## How I know it works
 
-| Parameter | | |
-|---|---|---|
-| `start` | required | first day |
-| `end` | optional | last day |
-| `sport` | optional | `running`, `cycling`, `swimming`, `walking` (or `run`, `bike`, `swim`, `walk`) or any other Garmin sport |
-| `limit` | optional | number of rows, default 200, at most 300; the most recent are kept |
+`pytest` runs on made-up data and needs no Garmin account. It covers:
 
-```
-3 activities 2026-05-11..2026-05-17 (local time; id | when | sport | moving time | distance | pace/speed | avg HR | power/load | TRIMP | flags)
-2026-05-12T16:30:00 | Tue 12-05 18:30 | run | 0:45:00 | 7.83 km | 5:45/km | HR142 | — | 116 | -
-2026-05-14T07:00:00 | Thu 14-05 09:00 | bike | 1:30:00 | 43.74 km | 29.2 km/h | HR136 | 187W NP192 IF0.80 TSS96 | 245 | -
-2026-05-16T06:00:00 | Sat 16-05 08:00 | swim/pool | 0:04:00 | 0.20 km | 2:00/100m | HR133 | — | 8 | -
-```
+- every tool, including wrong input and the read-only database;
+- both connections with real requests: the full OAuth flow, token theft, lockout, and a stdio client session;
+- the sync with a fake Garmin client: duplicates, failed downloads, rate limits.
 
-### get_activity
+Before publishing I also imported 192 of my own recordings (not in this repo) and compared the result with the app this came
+from: all 204 stored sessions were identical.
 
-| Parameter | | |
-|---|---|---|
-| `activity_id` | required | the id from `list_activities`, or a Garmin activity id |
+**Does a model use the tools well?** `evals/` has 18 questions about eight weeks of made-up training with known answers,
+such as "In which week did I not ride my bike?". They include a question without an answer and an activity name that tries to
+give the model instructions. `python3 evals/run.py --model sonnet` asks them through Claude Code and the real server, and
+scores the answer and the tools used. `pytest` checks, without a model, that the tools really return each answer.
+First run: 18 of 18 with `claude-sonnet-5-5` (19 December 2026). That is one run on a small set, so read it as "the tools are
+usable", not as proof that answers are always right.
 
-Times, distance, heart rate zones and load, plus per sport:
+## Quick start
 
-- **Cycling**: average and normalized power, IF, TSS, VI, EF, power zones, Pw:HR
-  decoupling, cadence; splits per 5 km, or per 10 minutes indoors.
-- **Running**: cadence, ground contact time, vertical oscillation, step length,
-  Pa:HR decoupling; splits per km.
-- **Swimming**: splits per 100 m with stroke count, and lengths per stroke.
-- **Multisport**: a list of all legs.
-
-```
-# cycling/generic Thursday 2026-05-14 09:00 (id 2026-05-14T07:00:00, garmin 1000002) — "Morning ride"
-time: moving 1:30:00 | timer 1:30:00 | elapsed 1:30:00
-distance 43.74 km | avg 29.2 km/h | ascent 310 m
-HR avg 136 max 148 | kcal 400 | TRIMP 245
-HR zones (min, %): Z1:0(0%) Z2:33(36%) Z3:50(55%) Z4:8(8%) Z5:0(0%) | Z2..Z5 from [122, 135, 144, 152] bpm
-power avg 187 W NP 192 W | IF 0.80 TSS 96 VI 1.02 | EF 1.41 W/bpm | FTP used 240 W
-power zones (min): P1:0 P2:37 P3:43 P4:11 P5:0 P6:0
-decoupling Pw:HR +0.3%
-cadence avg 85 max 85 rpm | indoor no | power source power meter (acme)
-
-## splits per 5 km
-5 km 0:10:17 29.2 km/h HR137 206W
-10 km 0:10:17 29.2 km/h HR130 164W
-...
-```
-
-### get_activity_samples
-
-| Parameter | | |
-|---|---|---|
-| `activity_id` | required | as above |
-| `from_sec`, `to_sec` | optional | a window, in seconds from the start |
-| `resolution` | optional | seconds per row (averages) |
-
-The whole activity comes as about 240 rows. A window of up to 1200 seconds comes
-at 1 second per row. At most 1200 rows per call. Columns without data are left out.
-
-```
-# samples cycling 2026-05-14T07:00:00: 600-602s, 1s buckets (means), 3 rows. Run cadence is per leg (x2 = spm).
-t_s,hr,speed_kmh,power_w,cadence,dist_m
-600,135,29.2,202,85,4860
-601,135,29.2,204,85,4868
-602,138,29.2,200,85,4876
-```
-
-### get_wellness
-
-| Parameter | | |
-|---|---|---|
-| `start`, `end` | | as above |
-| `metrics` | optional | a list with only the columns you want |
-
-One CSV row per day. Available metrics: `resting_hr`, `hrv_last_night`,
-`hrv_weekly_avg`, `hrv_status`, `hrv_baseline_low`, `hrv_baseline_high`, `sleep_s`,
-`deep_s`, `light_s`, `rem_s`, `awake_s`, `sleep_score`, `body_battery_high`,
-`body_battery_low`, `stress_avg`, `vo2max_run`, `vo2max_bike`,
-`training_readiness`, `readiness_level`, `weight_kg`, `body_fat_pct`. Which of
-these are filled depends on your device.
-
-```
-day,resting_hr,hrv_last_night,hrv_status,sleep_s_hm,sleep_score
-2026-05-12,50,61,BALANCED,7:30,82
-2026-05-13,52,55,BALANCED,6:45,71
-```
-
-### get_training_summary
-
-| Parameter | | |
-|---|---|---|
-| `start`, `end` | | as above |
-| `granularity` | optional | `day` (at most 120 days), `week` (default) or `month` |
-
-Sessions, time, distance and TSS per sport, total TRIMP, and CTL, ATL and TSB
-(fitness, fatigue and form) at the end of each period.
-
-```
-2026-W20: total 2:19 TRIMP 369 | run 1x 0:45 7.8km | bike 1x 1:30 43.7km TSS96 | swim 1x 0:04 0.2km | CTL 8 ATL 30 TSB -22
-```
-
-### get_strength_sessions
-
-| Parameter | | |
-|---|---|---|
-| `start`, `end` | | as above |
-
-Strength sessions recorded on the watch: time, heart rate and calories. Sets and
-weights from Garmin are not imported. If the database holds the strength log of
-[triathlon-coach](https://github.com/thijslnl/triathlon-coach), you get that
-instead, with every set (reps x kg, time or distance, RPE).
-
-## Installation
-
-You need a Linux machine with Docker.
+You need Linux with Docker. The containers run as user 1000.
 
 ```bash
-git clone https://github.com/thijslnl/garmin-mcp.git
-cd garmin-mcp
-cp config.example.yaml config.yaml
-cp .env.example .env
-mkdir -p data tokens state import
-sudo chown 1000:1000 data tokens state
+git clone https://github.com/thijslnl/garmin-mcp.git && cd garmin-mcp
+cp config.example.yaml config.yaml      # your thresholds, for correct zones and load
+cp .env.example .env                    # your time zone; Garmin login optional
+mkdir -p data tokens state import && sudo chown 1000:1000 data tokens state
 docker compose build
+
+docker compose run --rm sync login                      # once, asks for an MFA code if needed
+docker compose run --rm sync sync --since 2026-01-01    # about one Garmin call per second
 ```
 
-Fill in your thresholds in `config.yaml` and your time zone in `.env`. The
-containers run as user 1000, which must be able to read `config.yaml`.
-
-**Log in to Garmin once.** It asks for your email address and password if they are
-not in `.env`, and for an MFA code if Garmin wants one. After that the sync uses the
-tokens in `tokens/`.
-
-```bash
-docker compose run --rm sync login
-```
-
-**Fetch your history**, then check the result:
-
-```bash
-docker compose run --rm sync sync --since 2026-01-01
-docker compose run --rm sync status
-```
-
-This takes a while: one Garmin call per second, with about five calls per day of
-wellness data. If it stops, run it again; what is already there is skipped.
-
-**Keep it up to date** with a line in your crontab:
-
-```
-7,27,47 * * * * cd /path/to/garmin-mcp && docker compose run --rm -T sync >> data/sync.log 2>&1
-```
-
-### Connecting a client
-
-**Local clients (stdio).** The client starts the server itself; no login is needed.
-For Claude Code:
+Connect Claude Code over stdio:
 
 ```bash
 claude mcp add garmin -- docker compose -f /path/to/garmin-mcp/docker-compose.yml run --rm -T server python -m garmin_mcp.server --stdio
 ```
 
-For Claude Desktop, in `claude_desktop_config.json`:
+<details>
+<summary>Claude Desktop, HTTP mode and managing access</summary>
+
+Claude Desktop, in `claude_desktop_config.json`:
 
 ```json
 {
@@ -218,74 +108,29 @@ For Claude Desktop, in `claude_desktop_config.json`:
 }
 ```
 
-**HTTP.** `docker compose up -d` starts the server on `http://localhost:8790/mcp`,
-reachable from the machine itself only. This mode always requires a login with a
-password and a code from an authenticator app. Set those once:
+HTTP mode listens on `http://localhost:8790/mcp`, reachable from the machine itself only. Set the password and
+authenticator app once:
 
 ```bash
+docker compose up -d
 docker compose exec server python -m garmin_mcp.admin init
 ```
 
-Only Claude's own callback addresses can register as a client; set
-`MCP_ALLOWED_REDIRECTS` for another one.
+Claude's callback addresses are allowed by default. For another client, add `MCP_ALLOWED_REDIRECTS` under `environment` of
+the `server` service. See and end access with `garmin_mcp.admin` and `clients`, `revoke-client` or `revoke-all`.
 
-## Sync
+</details>
 
-| Command | |
-|---|---|
-| `sync` | new activities, and wellness at most every two hours |
-| `sync --since 2026-01-01` | everything from that day on |
-| `sync --only activities` | or `--only wellness` |
-| `import import/` | `.fit` or `.zip` files you put in the `import` folder, such as a Garmin export |
-| `recompute` | recalculates all zones; run this after changing thresholds |
-| `status` | last runs, errors and activities that failed |
+Scheduled sync, file import and all sync commands: [docs/sync.md](docs/sync.md). Run the tests with
+`pip install -r requirements.txt pytest && pytest`.
 
-Each one runs as `docker compose run --rm sync <command>`.
+## Limitations and next steps
 
-- **Going easy on Garmin**: one call per second, waiting after errors, stopping when
-  Garmin keeps refusing. Nothing is downloaded twice.
-- **Recorded twice?** If two devices recorded the same workout, one counts: a bike
-  computer goes before an indoor app, and an app before a watch.
-- **Exit codes**: 0 ok, 1 partly failed, 2 login needed, 3 already running, 4 rate
-  limited, 5 error.
-
-## How the numbers are made
-
-- **Moving time** is the base for pace and speed: active lengths only for swimming,
-  time above 3 km/h for cycling, the timer for everything else.
-- **Heart rate zones** start at 80, 89, 95 and 100 % of threshold heart rate, per
-  sport. Change this with `hr_zone_pct`.
-- **TRIMP** is the number of minutes in each zone times 1 to 5. Swimming has no zones,
-  because wrist heart rate is unreliable under water; its load comes from average heart rate.
-- **CTL, ATL, TSB** are the 42 and 7 day averages of TRIMP, and the difference. They
-  need about six weeks of history to mean something.
-- **TSS and IF** use the FTP in `config.yaml`, for old rides too.
-
-These are training estimates, not medical advice.
-
-## Privacy and security
-
-- `.env`, `config.yaml`, `tokens/`, `data/`, `state/` and `import/` are kept out of
-  git and out of the image. They hold your login, your health data or your settings.
-- What a tool returns goes to your MCP client, and so to the provider of the model
-  you use there.
-- GPS positions are not stored.
-- The server container is read-only, runs without privileges and gets neither
-  `.env` nor the Garmin tokens. The database is opened read-only as well.
-- HTTP mode uses OAuth 2.1 with PKCE. Access tokens last one hour, refresh tokens 30
-  days and only once. The password and tokens are stored as hashes; the
-  authenticator secret is in `state/auth.db`, so keep that folder private. Five wrong
-  logins block logging in for 15 minutes.
-- See and end access with `docker compose exec server python -m garmin_mcp.admin`
-  and `clients`, `revoke-client` or `revoke-all`.
-- Logs hold tool names, counts and error types, never arguments, health values or
-  login details.
-
-## Tests
-
-```bash
-pip install -r requirements.txt pytest
-pytest
-```
-
-The tests use made-up data and need no Garmin account.
+- It uses the unofficial Garmin Connect API, so a change at Garmin can break the sync. Not affiliated with Garmin.
+- The sync is tested with a fake Garmin client and real recordings, but this version has not yet run against a live
+  account.
+- For one person. There is one permission, so a connected client can read everything.
+- `data/`, `tokens/` and `state/` are not encrypted; `state/auth.db` also holds the authenticator secret.
+- Activity names and your own notes reach the model as plain text. The server cannot control what a client does with the
+  data through its other tools.
+- Next: harder questions, especially ones that went wrong in daily use, and scores for smaller models.
